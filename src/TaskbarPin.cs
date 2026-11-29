@@ -445,6 +445,8 @@ namespace TaskbarPin
     public class PinTrayForm : Form
     {
         private readonly System.Windows.Forms.Timer _pollTimer;
+        private readonly System.Windows.Forms.Timer _pulseTimer = new System.Windows.Forms.Timer { Interval = 20 };
+        private Action<bool> _finishPulse;
         private readonly NotifyIcon _trayIcon;
         private readonly ContextMenuStrip _contextMenu;
         private readonly ToolStripMenuItem _menuTogglePin;
@@ -545,6 +547,7 @@ namespace TaskbarPin
 
             UpdateVisualState();
 
+            _pulseTimer.Tick += delegate { FinishPulse(true); };
             _pollTimer = new System.Windows.Forms.Timer();
             _pollTimer.Interval = 50;
             _pollTimer.Tick += PollTimer_Tick;
@@ -722,13 +725,20 @@ namespace TaskbarPin
         private void OnMenuExit(object sender, EventArgs e)
         {
             _pollTimer.Stop();
+            _trayIcon.Visible = false;
+            FinishPulse(false);
             if (_isPinnedByApp)
             {
                 ApplyTaskbarAutoHide(true);
-                TriggerNativeTaskbarCollapse(_lastNonTrayForeground, true);
+                StartPulse(_lastNonTrayForeground, true, CloseAndExit);
+                return;
             }
-            _trayIcon.Visible = false;
-            Close(); // The form's Dispose method owns all icon/image resources.
+            CloseAndExit();
+        }
+
+        private void CloseAndExit()
+        {
+            Close();
             Application.Exit();
         }
 
@@ -739,6 +749,7 @@ namespace TaskbarPin
 
         public void SetPinnedState(bool pinTaskbar)
         {
+            FinishPulse(false);
             _isPinnedByApp = pinTaskbar;
             if (_isPinnedByApp)
             {
@@ -812,30 +823,71 @@ namespace TaskbarPin
             }
         }
 
+        // The standalone CLI has no message loop and completes the pulse before exiting.
         public static void TriggerNativeTaskbarCollapse(IntPtr preferredFallbackFg, bool includeFocusPulse)
         {
-            if (Win32.GetCapture() != IntPtr.Zero) return;
+            Action<bool> finish = BeginPulse(preferredFallbackFg, includeFocusPulse);
+            if (finish == null) return;
+            try { Thread.Sleep(20); }
+            finally { finish(true); }
+        }
+
+        private void StartPulse(IntPtr fallback, bool includeFocusPulse, Action completed = null)
+        {
+            FinishPulse(false);
+            Action<bool> finish = BeginPulse(fallback, includeFocusPulse);
+            if (finish == null)
+            {
+                if (completed != null) completed();
+                return;
+            }
+            _finishPulse = delegate(bool applyFocus)
+            {
+                try { finish(applyFocus); }
+                finally { if (applyFocus && completed != null) completed(); }
+            };
+            _pulseTimer.Start();
+        }
+
+        private void FinishPulse(bool applyFocus)
+        {
+            _pulseTimer.Stop();
+            Action<bool> finish = _finishPulse;
+            _finishPulse = null;
+            if (finish != null) finish(applyFocus);
+        }
+
+        private static Action<bool> BeginPulse(IntPtr preferredFallbackFg, bool includeFocusPulse)
+        {
+            if (Win32.GetCapture() != IntPtr.Zero) return null;
             IntPtr tray = Win32.FindWindow("Shell_TrayWnd", null);
-            if (tray == IntPtr.Zero) return;
+            if (tray == IntPtr.Zero) return null;
 
             TaskbarGeometry geometry = ReadTaskbarGeometry(tray, true);
-            if (geometry == null) return;
+            if (geometry == null) return null;
 
             Win32.POINT origPt;
-            if (!Win32.GetCursorPos(out origPt)) return;
+            if (!Win32.GetCursorPos(out origPt)) return null;
 
             Point touch, exit;
-            if (!geometry.GetCollapsePoints(new Point(origPt.x, origPt.y), out touch, out exit)) return;
+            if (!geometry.GetCollapsePoints(new Point(origPt.x, origPt.y), out touch, out exit)) return null;
 
-            if (!Win32.SetCursorPos(touch.X, touch.Y)) return;
-            try
+            if (!Win32.SetCursorPos(touch.X, touch.Y)) return null;
+            try { Win32.mouse_event(Win32.MOUSEEVENTF_MOVE, 0, 1, 0, UIntPtr.Zero); }
+            catch { Win32.SetCursorPos(exit.X, exit.Y); throw; }
+            return delegate(bool applyFocus)
             {
-                Win32.mouse_event(Win32.MOUSEEVENTF_MOVE, 0, 1, 0, UIntPtr.Zero);
-                Thread.Sleep(20);
-                Win32.mouse_event(Win32.MOUSEEVENTF_MOVE, 0, -1, 0, UIntPtr.Zero);
-            }
-            finally { Win32.SetCursorPos(exit.X, exit.Y); }
+                try
+                {
+                    if (applyFocus) Win32.mouse_event(Win32.MOUSEEVENTF_MOVE, 0, -1, 0, UIntPtr.Zero);
+                }
+                finally { Win32.SetCursorPos(exit.X, exit.Y); }
+                if (applyFocus && Win32.IsWindow(tray)) FinishTrayFocus(tray, preferredFallbackFg, includeFocusPulse);
+            };
+        }
 
+        private static void FinishTrayFocus(IntPtr tray, IntPtr preferredFallbackFg, bool includeFocusPulse)
+        {
             if (includeFocusPulse)
             {
                 IntPtr targetFg = Win32.GetForegroundWindow();
@@ -903,12 +955,12 @@ namespace TaskbarPin
                     else if (_collapseStage == 0 && msSinceUnpin >= 25)
                     {
                         _collapseStage = 1;
-                        TriggerNativeTaskbarCollapse(_lastNonTrayForeground, false);
+                        StartPulse(_lastNonTrayForeground, false);
                     }
                     else if (_collapseStage == 1 && msSinceUnpin >= 260)
                     {
                         _collapseStage = 2;
-                        TriggerNativeTaskbarCollapse(_lastNonTrayForeground, true);
+                        StartPulse(_lastNonTrayForeground, true);
                     }
                 }
             }
@@ -1097,6 +1149,8 @@ namespace TaskbarPin
             if (disposing && !_resourcesDisposed)
             {
                 _resourcesDisposed = true;
+                FinishPulse(false);
+                _pulseTimer.Dispose();
                 if (_pollTimer != null)
                 {
                     _pollTimer.Stop();

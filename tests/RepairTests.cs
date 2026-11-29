@@ -199,6 +199,19 @@ static class RepairTests
             Check("collapse times out independently of taskbar geometry", !(bool)TestAccess.Get(form, "_waitingForCollapse"));
         }
 
+        using (Form form = NewForm())
+        {
+            int completions = 0;
+            Action<bool> finish = delegate(bool active) { completions += active ? 1 : 10; };
+            TestAccess.Set(form, "_finishPulse", finish);
+            TestAccess.Call(form, "FinishPulse", true);
+            TestAccess.Call(form, "FinishPulse", true);
+            Check("deferred pulse completes once", completions == 1);
+            TestAccess.Set(form, "_finishPulse", finish);
+            form.Dispose();
+            Check("closing cancels the pending pulse without focus", completions == 11);
+        }
+
         Type formType = assembly.GetType(TestAccess.FormTypeName, true);
         IntPtr tray = new IntPtr(1), target = new IntPtr(2);
         int pulses = 0;
